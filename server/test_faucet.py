@@ -20,6 +20,10 @@ from faucet import ATOMS, App, Config, State, Store, Wallet, WalletError, Worker
 ALICE = "zqtest2YVVQP8Qx2W3oSUNvVhJGz6Y1occM4Tzh14mkrYQC3u1GjorYg"
 BOB = "zqtest22TPzeg3HUWdHrcbuZPTWHgb1tSb3BEmpQFmT8ADXtNueehssTj"
 CAROL = "zqtest2245FcQcWQaHxUkCSB1j9j8n5yT6x1DQwBEweHDFzwrux3qvTp6"
+# An exchange's wallet and two of its customers' deposit addresses.
+EXCHANGE = BOB
+DEPOSIT_1 = "zqtesti2" + "5Kd" * 20
+DEPOSIT_2 = "zqtesti2" + "7Ab" * 20
 
 
 def store(tmp: str) -> Store:
@@ -82,6 +86,41 @@ class Limits(unittest.TestCase):
             later, _ = s.admit(ALICE, "203.0.113.7", 10 * ATOMS, 400 * ATOMS, now + faucet.DAY + 1)
             self.assertIsNotNone(later)
 
+    def test_deposit_addresses_count_against_the_exchange_wallet(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            s = store(tmp)
+            now = 1_000_000.0
+            first, _ = s.admit(DEPOSIT_1, "203.0.113.7", 10 * ATOMS, 400 * ATOMS, now, wallet=EXCHANGE)
+            self.assertIsNotNone(first)
+            # Another customer code of the same exchange, from another connection.
+            other, why = s.admit(DEPOSIT_2, "198.51.100.1", 10 * ATOMS, 400 * ATOMS, now + 60, wallet=EXCHANGE)
+            self.assertIsNone(other)
+            self.assertTrue(why.startswith("wallet:"))
+            # The exchange's own short address is the same wallet.
+            own, why = s.admit(EXCHANGE, "198.51.100.2", 10 * ATOMS, 400 * ATOMS, now + 60)
+            self.assertIsNone(own)
+            self.assertTrue(why.startswith("wallet:"))
+            # What gets paid is the deposit address.
+            self.assertEqual(s.next_queued()[1], DEPOSIT_1)
+
+    def test_claims_from_before_deposit_addresses_still_count(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            path = Path(tmp) / "f.sqlite"
+            old = faucet.sqlite3.connect(str(path))
+            old.execute(
+                """CREATE TABLE claims (id TEXT PRIMARY KEY, created REAL NOT NULL, updated REAL NOT NULL,
+                address TEXT NOT NULL, ip_hash TEXT NOT NULL, amount_atoms INTEGER NOT NULL, status TEXT NOT NULL,
+                txid TEXT, error TEXT, attempts INTEGER NOT NULL DEFAULT 0)"""
+            )
+            now = 1_000_000.0
+            old.execute("INSERT INTO claims VALUES('a',?,?,?,'h',?,'sent',NULL,NULL,1)", (now, now, ALICE, 10 * ATOMS))
+            old.commit()
+            old.close()
+            s = Store(path, b"salt")
+            again, why = s.admit(ALICE, "198.51.100.1", 10 * ATOMS, 400 * ATOMS, now + 60)
+            self.assertIsNone(again)
+            self.assertTrue(why.startswith("wallet:"))
+
     def test_ipv6_counts_by_64(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             s = store(tmp)
@@ -121,6 +160,32 @@ class Limits(unittest.TestCase):
             self.assertEqual(again.get(a)["status"], "sent")
             self.assertIsNone(again.next_queued())
             again.close()
+
+
+class DepositWallet(unittest.TestCase):
+    def reply(self, code: int, out: str, err: str = ""):
+        seen = []
+
+        def run(args, **kw):
+            seen.append(args)
+            return subprocess.CompletedProcess(args, code, out, err)
+        return run, seen
+
+    def test_the_engine_names_the_exchange_wallet(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = config(tmp)
+            run, seen = self.reply(0, json.dumps({"valid": True, "kind": "integrated", "short_address": EXCHANGE, "tag": "77"}))
+            self.assertEqual(faucet.deposit_wallet(cfg, DEPOSIT_1, run=run), EXCHANGE)
+            self.assertEqual(seen[0][1:4], ["quantic-pq-wallet", "parse-address", "--network"])
+            self.assertIn(DEPOSIT_1, seen[0])
+            # Not a deposit address of this network.
+            run, _ = self.reply(0, json.dumps({"valid": False, "network": "zoka-quantic-testnet-v3"}))
+            self.assertIsNone(faucet.deposit_wallet(cfg, DEPOSIT_1, run=run))
+            run, _ = self.reply(0, json.dumps({"valid": True, "kind": "short", "short_address": EXCHANGE, "tag": None}))
+            self.assertIsNone(faucet.deposit_wallet(cfg, DEPOSIT_1, run=run))
+            run, _ = self.reply(1, "", "boom")
+            with self.assertRaises(WalletError):
+                faucet.deposit_wallet(cfg, DEPOSIT_1, run=run)
 
 
 class FakeEngine:
@@ -183,6 +248,14 @@ class Paying(unittest.TestCase):
         self.worker.step()
         self.assertEqual(self.store.get(b)["status"], "sent")
 
+    def test_a_deposit_address_is_paid_as_given(self):
+        claim, _ = self.store.admit(DEPOSIT_1, "203.0.113.1", 10 * ATOMS, 400 * ATOMS, time.time(), wallet=EXCHANGE)
+        self.worker.step()
+        self.assertEqual(self.store.get(claim)["status"], "sent")
+        send = self.engine.calls[-1]
+        # The engine writes the customer's code into the payment for the exchange.
+        self.assertEqual(send[send.index("--to") + 1], DEPOSIT_1)
+
     def test_waits_while_the_mirror_reads_the_chain(self):
         a, _ = self.store.admit(ALICE, "203.0.113.1", 10 * ATOMS, 400 * ATOMS, time.time())
         self.engine.balance["node_behind"] = True
@@ -242,7 +315,10 @@ class Http(unittest.TestCase):
                 raise WalletError("node API: down")
             return short in self.published
 
-        app = App(self.config, self.store, self.state, turnstile=turnstile, published=published)
+        def deposit_wallet(cfg, address):
+            return EXCHANGE if address in (DEPOSIT_1, DEPOSIT_2) else None
+
+        app = App(self.config, self.store, self.state, turnstile=turnstile, published=published, deposit_wallet=deposit_wallet)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), faucet.make_handler(app))
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -277,6 +353,26 @@ class Http(unittest.TestCase):
         status, figures, _ = self.call("GET", "/faucet/status")
         self.assertEqual((figures["amount"], figures["daily_cap"], figures["left_24h"], figures["queue"]), ("10", "400", "390", 1))
         self.assertTrue(figures["ready"])
+
+    def test_an_exchange_deposit_address_is_paid_and_counts_as_the_exchange(self):
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": DEPOSIT_1, "token": "good"})
+        self.assertEqual((status, body["status"]), (202, "queued"))
+        self.assertEqual(self.store.next_queued()[1], DEPOSIT_1)
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": DEPOSIT_2, "token": "good"}, {"CF-Connecting-IP": "198.51.100.3"})
+        self.assertEqual((status, body["field"]), (429, "address"))
+        self.assertIn("counts an exchange as one wallet", body["error"])
+        # A zqtesti2 text that is not a deposit address does not spend the check.
+        spent = len(self.tokens)
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": "zqtesti2" + "9" * 60, "token": "good"}, {"CF-Connecting-IP": "198.51.100.4"})
+        self.assertEqual((status, body["field"]), (400, "address"))
+        self.assertIn("not an exchange deposit address", body["error"])
+        self.assertEqual(len(self.tokens), spent)
+
+    def test_a_deposit_address_of_an_unpublished_exchange_is_refused(self):
+        self.published.discard(EXCHANGE)
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": DEPOSIT_1, "token": "good"})
+        self.assertEqual((status, body["field"]), (400, "address"))
+        self.assertIn("has not published its wallet", body["error"])
 
     def test_refusals(self):
         status, body, _ = self.call("POST", "/faucet/claim", {"address": "zqtest2bad", "token": "good"})

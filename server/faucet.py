@@ -4,10 +4,13 @@
 It runs next to seed2, behind the Cloudflare tunnel of api.zokascan.cc, which
 sends it the paths under /faucet/. Only the Python standard library is used.
 
-- A claim needs a published short address (zqtest2...) and a Cloudflare
-  Turnstile token, checked here with the secret key.
+- A claim needs a published short address (zqtest2...) or an exchange
+  deposit address (zqtesti2...: an exchange's short address and its
+  customer's code), and a Cloudflare Turnstile token, checked here with the
+  secret key.
 - One claim every 24 hours per wallet and per client IP (IPv6 by /64), and at
-  most --daily-cap-zka given in any 24 hours.
+  most --daily-cap-zka given in any 24 hours. A deposit address counts as the
+  exchange's wallet: new customer codes cost nothing to make.
 - Claims wait in a queue. One worker pays them, one at a time, with the wallet
   engine ZSilent uses (`zoka quantic-pq-wallet send`): a Zoka wallet has one
   payment in flight at a time, so the next one starts once the last is mined.
@@ -41,6 +44,9 @@ from typing import Callable, Optional
 ATOMS = 1_000_000
 DAY = 24 * 3600
 SHORT_ADDRESS = re.compile(r"^zqtest2[1-9A-HJ-NP-Za-km-z]{30,80}$")
+# An exchange deposit address: the exchange's short address and a customer code.
+INTEGRATED_ADDRESS = re.compile(r"^zqtesti2[1-9A-HJ-NP-Za-km-z]{30,100}$")
+ADDRESS_HELP = "Paste a Zoka Quantic Testnet short address (it starts with zqtest2) or an exchange deposit address (zqtesti2)."
 CLAIM_ID = re.compile(r"^[0-9a-f]{32}$")
 TURNSTILE_VERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 ACTIVE = ("queued", "sending", "sent")
@@ -131,9 +137,15 @@ class Store:
                 status TEXT NOT NULL,
                 txid TEXT,
                 error TEXT,
-                attempts INTEGER NOT NULL DEFAULT 0
+                attempts INTEGER NOT NULL DEFAULT 0,
+                wallet TEXT
             )"""
         )
+        # `wallet` came with exchange deposit addresses: the short address a
+        # claim counts against. Older claims have none: theirs is `address`.
+        columns = {row[1] for row in self.db.execute("PRAGMA table_info(claims)")}
+        if "wallet" not in columns:
+            self.db.execute("ALTER TABLE claims ADD COLUMN wallet TEXT")
         self.db.execute("CREATE INDEX IF NOT EXISTS claims_address ON claims(address, created)")
         self.db.execute("CREATE INDEX IF NOT EXISTS claims_ip ON claims(ip_hash, created)")
         self.db.execute("CREATE INDEX IF NOT EXISTS claims_status ON claims(status, created)")
@@ -151,8 +163,13 @@ class Store:
     def hash_ip(self, ip: str) -> str:
         return hashlib.sha256(self.salt + ip_key(ip).encode()).hexdigest()
 
-    def admit(self, address: str, ip: str, amount: int, cap: int, now: float) -> tuple[Optional[str], str]:
-        """A new queued claim, or why not: (claim id, "") or (None, reason)."""
+    def admit(self, address: str, ip: str, amount: int, cap: int, now: float, wallet: Optional[str] = None) -> tuple[Optional[str], str]:
+        """A new queued claim, or why not: (claim id, "") or (None, reason).
+
+        `address` is what gets paid; `wallet`, the short address it counts
+        against (the exchange's, for a deposit address), is `address` if not
+        given."""
+        wallet = wallet or address
         ip_hash = self.hash_ip(ip)
         since = now - DAY
         marks = ",".join("?" * len(ACTIVE))
@@ -160,8 +177,8 @@ class Store:
             self.db.execute("BEGIN IMMEDIATE")
             try:
                 row = self.db.execute(
-                    f"SELECT MIN(created) FROM claims WHERE address=? AND created>? AND status IN ({marks})",
-                    (address, since, *ACTIVE),
+                    f"SELECT MIN(created) FROM claims WHERE COALESCE(wallet,address)=? AND created>? AND status IN ({marks})",
+                    (wallet, since, *ACTIVE),
                 ).fetchone()
                 if row[0] is not None:
                     self.db.execute("ROLLBACK")
@@ -182,8 +199,8 @@ class Store:
                     return None, "cap"
                 claim = secrets.token_hex(16)
                 self.db.execute(
-                    "INSERT INTO claims(id,created,updated,address,ip_hash,amount_atoms,status) VALUES(?,?,?,?,?,?,'queued')",
-                    (claim, now, now, address, ip_hash, amount),
+                    "INSERT INTO claims(id,created,updated,address,ip_hash,amount_atoms,status,wallet) VALUES(?,?,?,?,?,?,'queued',?)",
+                    (claim, now, now, address, ip_hash, amount, wallet),
                 )
                 self.db.execute("COMMIT")
                 return claim, ""
@@ -325,6 +342,23 @@ def short_is_published(api: str, short: str, opener: Callable = urllib.request.u
         raise WalletError(f"node API: {exc}") from exc
 
 
+def deposit_wallet(config: Config, address: str, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> Optional[str]:
+    """The exchange's short address inside a deposit address, or None if it is
+    not one of this network. Asks the wallet engine, which needs no wallet."""
+    args = [config.zoka, "quantic-pq-wallet", "parse-address", "--network", "testnet", "--address", address, "--json"]
+    try:
+        done = run(args, capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin", "HOME": str(config.data)})
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise WalletError(f"parse-address: {exc}") from exc
+    reply = last_json_line(done.stdout or "") if done.returncode == 0 else None
+    if reply is None:
+        raise WalletError(f"parse-address: {(done.stderr or '').strip() or 'unreadable reply'}")
+    short = reply.get("short_address")
+    if reply.get("valid") is True and reply.get("kind") == "integrated" and isinstance(short, str) and SHORT_ADDRESS.match(short):
+        return short
+    return None
+
+
 def verify_turnstile(config: Config, token: str, ip: str, opener: Callable = urllib.request.urlopen) -> tuple[bool, str]:
     body = urllib.parse.urlencode({"secret": config.turnstile_secret, "response": token, "remoteip": ip}).encode()
     request = urllib.request.Request(TURNSTILE_VERIFY, data=body, method="POST")
@@ -440,7 +474,7 @@ class Worker:
 
 def public_reason(reason: str) -> str:
     if "resolve" in reason or "--to" in reason or "address" in reason:
-        return "The faucet could not pay that address. Check that it is a Zoka Quantic Testnet short address."
+        return "The faucet could not pay that address. Check that it is a Zoka Quantic Testnet short address or an exchange deposit address."
     return "The faucet could not send this payment. Try again tomorrow."
 
 
@@ -476,6 +510,7 @@ class App:
     limiter: Limiter = field(default_factory=Limiter)
     turnstile: Callable[[Config, str, str], tuple[bool, str]] = verify_turnstile
     published: Callable[[str, str], bool] = short_is_published
+    deposit_wallet: Callable[[Config, str], Optional[str]] = deposit_wallet
 
 
 def wait_text(seconds: int) -> str:
@@ -563,13 +598,19 @@ def make_handler(app: App):
                 return self.reply(400, {"error": "Send JSON."})
             address = str(body.get("address", "")).strip() if isinstance(body, dict) else ""
             token = str(body.get("token", "")) if isinstance(body, dict) else ""
-            if not SHORT_ADDRESS.match(address):
-                return self.reply(400, {"error": "Paste a Zoka Quantic Testnet short address: it starts with zqtest2.", "field": "address"})
+            deposit = bool(INTEGRATED_ADDRESS.match(address))
+            if not (deposit or SHORT_ADDRESS.match(address)):
+                return self.reply(400, {"error": ADDRESS_HELP, "field": "address"})
             if not token or len(token) > MAX_TOKEN:
                 return self.reply(400, {"error": "Complete the check first.", "field": "token"})
             # The address first: a mistyped one should not spend the check.
             try:
-                if not app.published(app.config.api, address):
+                wallet = app.deposit_wallet(app.config, address) if deposit else address
+                if wallet is None:
+                    return self.reply(400, {"error": "That is not an exchange deposit address of the Zoka Quantic Testnet. Copy it again from the exchange.", "field": "address"})
+                if not app.published(app.config.api, wallet):
+                    if deposit:
+                        return self.reply(400, {"error": "The exchange behind that deposit address has not published its wallet yet. Ask the exchange, or use your own wallet's short address.", "field": "address"})
                     return self.reply(400, {"error": "That short address is not published yet. Open the wallet, wait until its short address appears and try again.", "field": "address"})
             except WalletError as exc:
                 log(f"address check: {exc}")
@@ -578,9 +619,11 @@ def make_handler(app: App):
             if not ok:
                 log(f"claim refused: {why}")
                 return self.reply(403, {"error": "The check did not pass. Try it again.", "field": "token"})
-            claim, reason = app.store.admit(address, ip, app.config.amount_atoms, app.config.daily_cap_atoms, now)
+            claim, reason = app.store.admit(address, ip, app.config.amount_atoms, app.config.daily_cap_atoms, now, wallet=wallet)
             if claim is None:
                 kind, _, rest = reason.partition(":")
+                if kind == "wallet" and deposit:
+                    return self.reply(429, {"error": f"This exchange already got its ZKA today: the faucet counts an exchange as one wallet. Come back in {wait_text(int(rest))}, or use your own wallet's short address.", "field": "address"})
                 if kind == "wallet":
                     return self.reply(429, {"error": f"This wallet already got its ZKA today. Come back in {wait_text(int(rest))}.", "field": "address"})
                 if kind == "ip":

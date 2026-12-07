@@ -62,6 +62,19 @@ describe("the faucet page", () => {
     expect(api.claim).not.toHaveBeenCalled();
   });
 
+  it("sends an exchange deposit address as it was pasted", async () => {
+    const { run, q, pass, api } = page();
+    await run.ready;
+    const deposit = "zqtesti2" + "5Kd".repeat(20);
+    const input = q("#address") as HTMLInputElement;
+    input.value = ` ${deposit} `;
+    input.dispatchEvent(new Event("input"));
+    pass();
+    q("[data-form]").dispatchEvent(new Event("submit", { cancelable: true }));
+    expect(q("[data-address-error]").textContent).toBe("");
+    expect(api.claim).toHaveBeenCalledWith(deposit, expect.any(String));
+  });
+
   it("sends a claim, follows it and shows the payment", async () => {
     const { run, q, pass, api, timers, saved, turnstile } = page();
     await run.ready;
