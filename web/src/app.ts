@@ -1,6 +1,6 @@
 // The page: the faucet's figures, the form with the Turnstile check, and the
 // request followed until its payment leaves.
-import { ApiError, EXPLORER, SHORT_ADDRESS, SITE_KEY, normalizeAddress, type Claim, type FaucetApi, type Status } from "./api";
+import { ApiError, EXPLORER, SITE_KEY, normalizeAddress, payable, type Claim, type FaucetApi, type Status } from "./api";
 
 export interface Turnstile {
   render(element: HTMLElement, options: Record<string, unknown>): string;
@@ -168,8 +168,8 @@ export function start(root: Document, deps: Deps): { ready: Promise<void> } {
     show(addressError, null);
     show(tokenError, null);
     show(formError, null);
-    if (!SHORT_ADDRESS.test(address)) {
-      show(addressError, "Paste a Zoka Quantic Testnet short address: it starts with zqtest2.");
+    if (!payable(address)) {
+      show(addressError, "Paste a Zoka Quantic Testnet short address (it starts with zqtest2) or an exchange deposit address (zqtesti2).");
       return;
     }
     busy = true;

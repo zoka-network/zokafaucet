@@ -92,3 +92,9 @@ export function normalizeAddress(text: string): string {
 }
 
 export const SHORT_ADDRESS = /^zqtest2[1-9A-HJ-NP-Za-km-z]{30,80}$/;
+
+/** An exchange deposit address: the exchange's short address and a customer code. */
+export const DEPOSIT_ADDRESS = /^zqtesti2[1-9A-HJ-NP-Za-km-z]{30,100}$/;
+
+/** What the faucet can pay: a short address, or an exchange deposit address. */
+export const payable = (address: string): boolean => SHORT_ADDRESS.test(address) || DEPOSIT_ADDRESS.test(address);
