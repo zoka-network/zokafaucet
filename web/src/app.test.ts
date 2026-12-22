@@ -115,6 +115,14 @@ describe("the faucet page", () => {
     expect(q('a[aria-label="X / Twitter"]').getAttribute("href")).toBe("https://x.com/zokanetwork");
     expect(q('a[aria-label="Discord"]').getAttribute("href")).toBe("https://discord.gg/uZRPcNb3m7");
   });
+
+  it("links the testnet's other sites in the footer", () => {
+    const { q } = page();
+    const footer = [...q("footer").querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    for (const site of ["https://zoka.network", "https://wallet.zoka.network", "https://zokascan.cc", "https://testnet-pool.zoka.network"]) {
+      expect(footer).toContain(site);
+    }
+  });
 });
 
 describe("the API client", () => {
