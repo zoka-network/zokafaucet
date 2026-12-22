@@ -1,6 +1,8 @@
 /* Zoka Faucet: the look of ZokaScan, zoka.network and the web wallet. Black,
    hairline borders and square corners, light Inter for figures, JetBrains Mono
-   for labels and buttons, the Quantic pink for what is alive or pressable. */
+   for labels and buttons. As on zoka.network, the main button is white and the
+   Quantic pink stays in small things: what is live, links and focus. Titles
+   and labels are white and grey. */
 
 @font-face { font-family: "Inter"; font-style: normal; font-weight: 300 900; font-display: swap; src: url("/fonts/inter-latin.woff2") format("woff2"); }
 @font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 400 500; font-display: swap; src: url("/fonts/jetbrains-mono-latin.woff2") format("woff2"); }
@@ -43,7 +45,7 @@ a:hover { color: #ffe1f1; text-decoration: underline; text-underline-offset: 4px
 ::selection { background: #f2abd055; }
 [hidden] { display: none !important; }
 
-.eyebrow { font-family: var(--mono); font-size: 10px; letter-spacing: .14em; text-transform: uppercase; color: var(--pink); }
+.eyebrow { font-family: var(--mono); font-size: 10px; letter-spacing: .22em; text-transform: uppercase; color: #a1a1a8; }
 .label { font-family: var(--mono); font-size: 10px; font-weight: 400; letter-spacing: .1em; text-transform: uppercase; color: var(--label); }
 .mono { font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; color: var(--text-3); }
 .hint { font-size: 12.5px; color: var(--muted); line-height: 1.6; }
@@ -62,7 +64,7 @@ a:hover { color: #ffe1f1; text-decoration: underline; text-underline-offset: 4px
 .brand { display: flex; align-items: baseline; gap: 14px; white-space: nowrap; color: inherit; }
 .brand:hover { text-decoration: none; }
 .brand-name { font-family: var(--mono); font-size: 12px; letter-spacing: .42em; color: #ececef; transition: color .2s; }
-.brand:hover .brand-name { color: var(--pink); }
+.brand:hover .brand-name { color: #fff; }
 .brand-net { font-family: var(--mono); font-size: 9px; letter-spacing: .14em; text-transform: uppercase; color: var(--muted); }
 .bar-links { margin-left: auto; display: flex; align-items: center; gap: 22px; font-family: var(--mono); font-size: 10px; letter-spacing: .14em; text-transform: uppercase; }
 .bar-links a { color: #a49aa8; white-space: nowrap; }
@@ -74,7 +76,7 @@ a:hover { color: #ffe1f1; text-decoration: underline; text-underline-offset: 4px
 .figures { grid-area: figures; }
 .claim { grid-area: claim; }
 .intro .title { margin-top: 14px; font-size: clamp(34px, 4.6vw, 58px); font-weight: 300; letter-spacing: -.045em; line-height: 1.05; color: var(--text); }
-.intro .title em { font-style: normal; color: var(--pink); }
+.intro .title em { font-style: normal; }
 .stats { margin-top: 36px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--line); border-left: 1px solid var(--line); }
 .stat { padding: 20px 20px 22px; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--panel); min-width: 0; }
 .stat-value { margin-top: 14px; font-size: 26px; font-weight: 300; letter-spacing: -.03em; color: var(--text); font-variant-numeric: tabular-nums; line-height: 1.2; }
@@ -97,8 +99,10 @@ a:hover { color: #ffe1f1; text-decoration: underline; text-underline-offset: 4px
 .turnstile { min-height: 65px; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 48px; padding: 0 22px; border: 1px solid var(--line-input); font-family: var(--mono); font-size: 11px; letter-spacing: .16em; text-transform: uppercase; color: #eeeeef; white-space: nowrap; transition: background .2s, color .2s, border-color .2s; }
 .btn:disabled { opacity: .4; }
-.btn.primary { background: var(--pink); border-color: var(--pink); color: var(--pink-ink); }
-.btn.primary:hover:not(:disabled) { background: var(--pink-hover); border-color: var(--pink-hover); }
+/* The main button is zoka.network's: white, with a soft light under it. */
+.btn.primary { background: #fafafa; border-color: #fafafa; color: #0a0a0b; box-shadow: 0 10px 40px #ffffff1a; }
+.btn.primary:hover:not(:disabled) { background: #fff; border-color: #fff; box-shadow: 0 0 40px #ffffff30; }
+.btn.primary:disabled { box-shadow: none; }
 .btn.block { width: 100%; }
 .link { font-family: var(--mono); font-size: 10px; letter-spacing: .12em; text-transform: uppercase; color: var(--link); }
 
@@ -115,7 +119,7 @@ a:hover { color: #ffe1f1; text-decoration: underline; text-underline-offset: 4px
 .card:hover { border-color: #f2abd060; text-decoration: none; color: var(--text-3); }
 .card h3 { font-size: 21px; font-weight: 300; letter-spacing: -.02em; color: var(--text); }
 .card p { font-size: 13.5px; line-height: 1.6; }
-.card .label { color: var(--muted); }
+.card .label { font-size: 10px; letter-spacing: .1em; color: var(--muted); }
 .card .link { margin-top: auto; padding-top: 6px; }
 
 /* Footer */
@@ -137,6 +141,8 @@ a:hover { color: #ffe1f1; text-decoration: underline; text-underline-offset: 4px
 @media (max-width: 640px) {
   :root { --gutter: 20px; }
   .site-nav { height: 60px; gap: 14px; }
+  /* The brand as zoka.network draws it on a phone. */
+  .brand-name { font-size: 10px; letter-spacing: .32em; }
   .brand-net, .wide-only { display: none; }
   .bar-links { gap: 16px; }
   .hero { padding-top: 28px; }
