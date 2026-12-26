@@ -4,13 +4,15 @@
 It runs next to seed2, behind the Cloudflare tunnel of api.zokascan.cc, which
 sends it the paths under /faucet/. Only the Python standard library is used.
 
-- A claim needs a published short address (zqtest2...) or an exchange
-  deposit address (zqtesti2...: an exchange's short address and its
+- A claim needs a published short address (zqtest2...), a full address
+  (also zqtest2..., about 1,760 characters: it needs no publishing), or an
+  exchange deposit address (zqtesti2...: an exchange's short address and its
   customer's code), and a Cloudflare Turnstile token, checked here with the
   secret key.
 - One claim every 24 hours per wallet and per client IP (IPv6 by /64), and at
   most --daily-cap-zka given in any 24 hours. A deposit address counts as the
-  exchange's wallet: new customer codes cost nothing to make.
+  exchange's wallet: new customer codes cost nothing to make. A full address
+  counts as its own short address.
 - Claims wait in a queue. One worker pays them, one at a time, with the wallet
   engine ZSilent uses (`zoka quantic-pq-wallet send`): a Zoka wallet has one
   payment in flight at a time, so the next one starts once the last is mined.
@@ -46,12 +48,23 @@ DAY = 24 * 3600
 SHORT_ADDRESS = re.compile(r"^zqtest2[1-9A-HJ-NP-Za-km-z]{30,80}$")
 # An exchange deposit address: the exchange's short address and a customer code.
 INTEGRATED_ADDRESS = re.compile(r"^zqtesti2[1-9A-HJ-NP-Za-km-z]{30,100}$")
-ADDRESS_HELP = "Paste a Zoka Quantic Testnet short address (it starts with zqtest2) or an exchange deposit address (zqtesti2)."
+# A full address: on the testnet it starts like the short one, but it carries
+# the whole public key (1,763 characters today). It is paid without asking the
+# node, so it works before the wallet has published its short address.
+FULL_ADDRESS = re.compile(r"^zqtest2[1-9A-HJ-NP-Za-km-z]{1000,3000}$")
+ADDRESS_HELP = "Paste a Zoka Quantic Testnet address: the short one (zqtest2…), the full one or an exchange deposit address (zqtesti2…)."
 CLAIM_ID = re.compile(r"^[0-9a-f]{32}$")
 TURNSTILE_VERIFY = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 ACTIVE = ("queued", "sending", "sent")
-MAX_BODY = 4096
+# A full address and a Turnstile token fit with room to spare.
+MAX_BODY = 8192
 MAX_TOKEN = 2048
+# Address checks that may wait on the node at once. An unknown short address
+# keeps one waiting about 20 s; past this many the faucet answers "busy"
+# instead of piling up threads.
+ADDRESS_CHECKS = 16
+# A connection that sends nothing for this long is closed.
+SOCKET_TIMEOUT = 30
 
 
 def log(message: str) -> None:
@@ -342,9 +355,11 @@ def short_is_published(api: str, short: str, opener: Callable = urllib.request.u
         raise WalletError(f"node API: {exc}") from exc
 
 
-def deposit_wallet(config: Config, address: str, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> Optional[str]:
-    """The exchange's short address inside a deposit address, or None if it is
-    not one of this network. Asks the wallet engine, which needs no wallet."""
+def address_wallet(config: Config, address: str, kind: str, run: Callable[..., subprocess.CompletedProcess] = subprocess.run) -> Optional[str]:
+    """The short address a full or deposit address counts against (the
+    exchange's, for a deposit address), or None if it is not an address of
+    that kind on this network. Asks the wallet engine, which needs no wallet
+    and no node."""
     args = [config.zoka, "quantic-pq-wallet", "parse-address", "--network", "testnet", "--address", address, "--json"]
     try:
         done = run(args, capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin", "HOME": str(config.data)})
@@ -354,7 +369,7 @@ def deposit_wallet(config: Config, address: str, run: Callable[..., subprocess.C
     if reply is None:
         raise WalletError(f"parse-address: {(done.stderr or '').strip() or 'unreadable reply'}")
     short = reply.get("short_address")
-    if reply.get("valid") is True and reply.get("kind") == "integrated" and isinstance(short, str) and SHORT_ADDRESS.match(short):
+    if reply.get("valid") is True and reply.get("kind") == kind and isinstance(short, str) and SHORT_ADDRESS.match(short):
         return short
     return None
 
@@ -474,7 +489,7 @@ class Worker:
 
 def public_reason(reason: str) -> str:
     if "resolve" in reason or "--to" in reason or "address" in reason:
-        return "The faucet could not pay that address. Check that it is a Zoka Quantic Testnet short address or an exchange deposit address."
+        return "The faucet could not pay that address. Check that it is a Zoka Quantic Testnet address: short, full or an exchange deposit address."
     return "The faucet could not send this payment. Try again tomorrow."
 
 
@@ -510,7 +525,8 @@ class App:
     limiter: Limiter = field(default_factory=Limiter)
     turnstile: Callable[[Config, str, str], tuple[bool, str]] = verify_turnstile
     published: Callable[[str, str], bool] = short_is_published
-    deposit_wallet: Callable[[Config, str], Optional[str]] = deposit_wallet
+    address_wallet: Callable[[Config, str, str], Optional[str]] = address_wallet
+    checks: threading.BoundedSemaphore = field(default_factory=lambda: threading.BoundedSemaphore(ADDRESS_CHECKS))
 
 
 def wait_text(seconds: int) -> str:
@@ -522,6 +538,7 @@ def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
         server_version = "zoka-faucet"
         sys_version = ""
+        timeout = SOCKET_TIMEOUT
 
         def log_message(self, fmt, *args):  # no access log: no IPs in the journal
             return
@@ -599,22 +616,33 @@ def make_handler(app: App):
             address = str(body.get("address", "")).strip() if isinstance(body, dict) else ""
             token = str(body.get("token", "")) if isinstance(body, dict) else ""
             deposit = bool(INTEGRATED_ADDRESS.match(address))
-            if not (deposit or SHORT_ADDRESS.match(address)):
+            full = not deposit and bool(FULL_ADDRESS.match(address))
+            if not (deposit or full or SHORT_ADDRESS.match(address)):
                 return self.reply(400, {"error": ADDRESS_HELP, "field": "address"})
             if not token or len(token) > MAX_TOKEN:
                 return self.reply(400, {"error": "Complete the check first.", "field": "token"})
             # The address first: a mistyped one should not spend the check.
+            if not app.checks.acquire(blocking=False):
+                return self.reply(503, {"error": "The faucet is busy. Try again in a minute."}, {"Retry-After": "60"})
             try:
-                wallet = app.deposit_wallet(app.config, address) if deposit else address
-                if wallet is None:
+                if deposit or full:
+                    wallet = app.address_wallet(app.config, address, "integrated" if deposit else "full")
+                else:
+                    wallet = address
+                if wallet is None and deposit:
                     return self.reply(400, {"error": "That is not an exchange deposit address of the Zoka Quantic Testnet. Copy it again from the exchange.", "field": "address"})
-                if not app.published(app.config.api, wallet):
+                if wallet is None:
+                    return self.reply(400, {"error": "That is not a full address of the Zoka Quantic Testnet. Copy it again from the wallet.", "field": "address"})
+                # A full address is paid as it is: the node need not know it.
+                if not full and not app.published(app.config.api, wallet):
                     if deposit:
-                        return self.reply(400, {"error": "The exchange behind that deposit address has not published its wallet yet. Ask the exchange, or use your own wallet's short address.", "field": "address"})
-                    return self.reply(400, {"error": "That short address is not published yet. Open the wallet, wait until its short address appears and try again.", "field": "address"})
+                        return self.reply(400, {"error": "The exchange behind that deposit address has not published its wallet yet. Ask the exchange, or use your own wallet's address.", "field": "address"})
+                    return self.reply(400, {"error": "That short address is not published yet. Paste your wallet's full address instead, or wait until the wallet publishes its short address and try again.", "field": "address"})
             except WalletError as exc:
                 log(f"address check: {exc}")
                 return self.reply(503, {"error": "The faucet cannot reach the network right now. Try again in a few minutes."})
+            finally:
+                app.checks.release()
             ok, why = app.turnstile(app.config, token, ip)
             if not ok:
                 log(f"claim refused: {why}")
@@ -623,7 +651,7 @@ def make_handler(app: App):
             if claim is None:
                 kind, _, rest = reason.partition(":")
                 if kind == "wallet" and deposit:
-                    return self.reply(429, {"error": f"This exchange already got its ZKA today: the faucet counts an exchange as one wallet. Come back in {wait_text(int(rest))}, or use your own wallet's short address.", "field": "address"})
+                    return self.reply(429, {"error": f"This exchange already got its ZKA today: the faucet counts an exchange as one wallet. Come back in {wait_text(int(rest))}, or use your own wallet's address.", "field": "address"})
                 if kind == "wallet":
                     return self.reply(429, {"error": f"This wallet already got its ZKA today. Come back in {wait_text(int(rest))}.", "field": "address"})
                 if kind == "ip":

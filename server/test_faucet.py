@@ -24,6 +24,10 @@ CAROL = "zqtest2245FcQcWQaHxUkCSB1j9j8n5yT6x1DQwBEweHDFzwrux3qvTp6"
 EXCHANGE = BOB
 DEPOSIT_1 = "zqtesti2" + "5Kd" * 20
 DEPOSIT_2 = "zqtesti2" + "7Ab" * 20
+# A full address: the same zqtest2 start, 1,763 characters. DAVE's short
+# address is not published, and his full one is paid anyway.
+DAVE = "zqtest22eDiNABiPYvYSfhSKuFZqpAjZAk7tZBxWJJWw5HSL4myHhTfLt"
+DAVE_FULL = "zqtest22C2RP" + "Kd7" * 583 + "Zq"
 
 
 def store(tmp: str) -> Store:
@@ -48,6 +52,13 @@ class Helpers(unittest.TestCase):
             self.assertTrue(faucet.SHORT_ADDRESS.match(good))
         for bad in ("", "zqtest2", "zq1" + ALICE[7:], ALICE + "0", ALICE.replace("Y", "l"), "zqtest2" + "F" * 1700):
             self.assertFalse(faucet.SHORT_ADDRESS.match(bad), bad)
+
+    def test_full_addresses(self):
+        self.assertEqual(len(DAVE_FULL), 1763)
+        self.assertTrue(faucet.FULL_ADDRESS.match(DAVE_FULL))
+        self.assertTrue(faucet.FULL_ADDRESS.match("zqtest2" + "F" * 1700))
+        for bad in (ALICE, DEPOSIT_1, "zqtest2" + "F" * 5000, DAVE_FULL.replace("K", "0"), "ZQKEY" + DAVE_FULL[7:]):
+            self.assertFalse(faucet.FULL_ADDRESS.match(bad), bad[:20])
 
     def test_address_check_outwaits_the_node_asking_its_peers(self):
         # The node takes about 20 s to answer that nobody knows an address.
@@ -175,17 +186,28 @@ class DepositWallet(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cfg = config(tmp)
             run, seen = self.reply(0, json.dumps({"valid": True, "kind": "integrated", "short_address": EXCHANGE, "tag": "77"}))
-            self.assertEqual(faucet.deposit_wallet(cfg, DEPOSIT_1, run=run), EXCHANGE)
+            self.assertEqual(faucet.address_wallet(cfg, DEPOSIT_1, "integrated", run=run), EXCHANGE)
             self.assertEqual(seen[0][1:4], ["quantic-pq-wallet", "parse-address", "--network"])
             self.assertIn(DEPOSIT_1, seen[0])
             # Not a deposit address of this network.
             run, _ = self.reply(0, json.dumps({"valid": False, "network": "zoka-quantic-testnet-v3"}))
-            self.assertIsNone(faucet.deposit_wallet(cfg, DEPOSIT_1, run=run))
+            self.assertIsNone(faucet.address_wallet(cfg, DEPOSIT_1, "integrated", run=run))
             run, _ = self.reply(0, json.dumps({"valid": True, "kind": "short", "short_address": EXCHANGE, "tag": None}))
-            self.assertIsNone(faucet.deposit_wallet(cfg, DEPOSIT_1, run=run))
+            self.assertIsNone(faucet.address_wallet(cfg, DEPOSIT_1, "integrated", run=run))
             run, _ = self.reply(1, "", "boom")
             with self.assertRaises(WalletError):
-                faucet.deposit_wallet(cfg, DEPOSIT_1, run=run)
+                faucet.address_wallet(cfg, DEPOSIT_1, "integrated", run=run)
+
+    def test_the_engine_names_the_short_address_of_a_full_one(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = config(tmp)
+            run, seen = self.reply(0, json.dumps({"valid": True, "kind": "full", "short_address": DAVE, "tag": None}))
+            self.assertEqual(faucet.address_wallet(cfg, DAVE_FULL, "full", run=run), DAVE)
+            self.assertIn(DAVE_FULL, seen[0])
+            # A deposit address is not taken for a full one, nor the other way round.
+            self.assertIsNone(faucet.address_wallet(cfg, DAVE_FULL, "integrated", run=run))
+            run, _ = self.reply(0, json.dumps({"valid": False, "network": "zoka-quantic-testnet-v3"}))
+            self.assertIsNone(faucet.address_wallet(cfg, DAVE_FULL, "full", run=run))
 
 
 class FakeEngine:
@@ -315,10 +337,12 @@ class Http(unittest.TestCase):
                 raise WalletError("node API: down")
             return short in self.published
 
-        def deposit_wallet(cfg, address):
-            return EXCHANGE if address in (DEPOSIT_1, DEPOSIT_2) else None
+        def address_wallet(cfg, address, kind):
+            if kind == "integrated":
+                return EXCHANGE if address in (DEPOSIT_1, DEPOSIT_2) else None
+            return DAVE if address == DAVE_FULL else None
 
-        app = App(self.config, self.store, self.state, turnstile=turnstile, published=published, deposit_wallet=deposit_wallet)
+        self.app = app = App(self.config, self.store, self.state, turnstile=turnstile, published=published, address_wallet=address_wallet)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), faucet.make_handler(app))
         self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -367,6 +391,41 @@ class Http(unittest.TestCase):
         self.assertEqual((status, body["field"]), (400, "address"))
         self.assertIn("not an exchange deposit address", body["error"])
         self.assertEqual(len(self.tokens), spent)
+
+    def test_a_full_address_is_paid_without_being_published(self):
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": DAVE_FULL, "token": "good"})
+        self.assertEqual((status, body["status"]), (202, "queued"))
+        self.assertEqual(self.store.next_queued()[1], DAVE_FULL)
+        # It counts as its short address: the short one gets nothing more today.
+        self.published.add(DAVE)
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": DAVE, "token": "good"}, {"CF-Connecting-IP": "198.51.100.6"})
+        self.assertEqual((status, body["field"]), (429, "address"))
+        self.assertIn("already got its ZKA today", body["error"])
+        # A long zqtest2 text the engine does not read does not spend the check.
+        spent = len(self.tokens)
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": "zqtest2" + "F" * 1700, "token": "good"}, {"CF-Connecting-IP": "198.51.100.7"})
+        self.assertEqual((status, body["field"]), (400, "address"))
+        self.assertIn("not a full address", body["error"])
+        self.assertEqual(len(self.tokens), spent)
+
+    def test_an_unpublished_short_address_points_to_the_full_one(self):
+        status, body, _ = self.call("POST", "/faucet/claim", {"address": DAVE, "token": "good"})
+        self.assertEqual((status, body["field"]), (400, "address"))
+        self.assertIn("full address", body["error"])
+
+    def test_address_checks_waiting_at_once_are_bounded(self):
+        for _ in range(faucet.ADDRESS_CHECKS):
+            self.assertTrue(self.app.checks.acquire(blocking=False))
+        try:
+            status, body, headers = self.call("POST", "/faucet/claim", {"address": ALICE, "token": "good"})
+            self.assertEqual(status, 503)
+            self.assertIn("busy", body["error"])
+            self.assertEqual(headers["Retry-After"], "60")
+        finally:
+            for _ in range(faucet.ADDRESS_CHECKS):
+                self.app.checks.release()
+        status, _, _ = self.call("POST", "/faucet/claim", {"address": ALICE, "token": "good"})
+        self.assertEqual(status, 202)
 
     def test_a_deposit_address_of_an_unpublished_exchange_is_refused(self):
         self.published.discard(EXCHANGE)

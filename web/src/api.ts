@@ -96,5 +96,10 @@ export const SHORT_ADDRESS = /^zqtest2[1-9A-HJ-NP-Za-km-z]{30,80}$/;
 /** An exchange deposit address: the exchange's short address and a customer code. */
 export const DEPOSIT_ADDRESS = /^zqtesti2[1-9A-HJ-NP-Za-km-z]{30,100}$/;
 
-/** What the faucet can pay: a short address, or an exchange deposit address. */
-export const payable = (address: string): boolean => SHORT_ADDRESS.test(address) || DEPOSIT_ADDRESS.test(address);
+/** A full address: it starts like the short one but holds the whole public key
+ * (1,763 characters). The faucet pays it before its short address is published. */
+export const FULL_ADDRESS = /^zqtest2[1-9A-HJ-NP-Za-km-z]{1000,3000}$/;
+
+/** What the faucet can pay: a short, full or exchange deposit address. */
+export const payable = (address: string): boolean =>
+  SHORT_ADDRESS.test(address) || FULL_ADDRESS.test(address) || DEPOSIT_ADDRESS.test(address);

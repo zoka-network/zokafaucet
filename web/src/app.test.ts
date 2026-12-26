@@ -47,7 +47,7 @@ describe("the faucet page", () => {
     expect(q("[data-live]").textContent).toBe("Ready");
   });
 
-  it("asks for the check and a short address before sending", async () => {
+  it("asks for the check and an address before sending", async () => {
     const { run, q, pass, api } = page();
     await run.ready;
     const input = q("#address") as HTMLInputElement;
@@ -58,7 +58,7 @@ describe("the faucet page", () => {
     pass();
     expect(submit.disabled).toBe(false);
     q("[data-form]").dispatchEvent(new Event("submit", { cancelable: true }));
-    expect(q("[data-address-error]").textContent).toContain("starts with zqtest2");
+    expect(q("[data-address-error]").textContent).toContain("the short one (zqtest2…), the full one");
     expect(api.claim).not.toHaveBeenCalled();
   });
 
@@ -73,6 +73,19 @@ describe("the faucet page", () => {
     q("[data-form]").dispatchEvent(new Event("submit", { cancelable: true }));
     expect(q("[data-address-error]").textContent).toBe("");
     expect(api.claim).toHaveBeenCalledWith(deposit, expect.any(String));
+  });
+
+  it("sends a full address in one piece, even if it was pasted across lines", async () => {
+    const { run, q, pass, api } = page();
+    await run.ready;
+    const full = "zqtest22C2RP" + "Kd7".repeat(583) + "Zq";
+    const input = q("#address") as HTMLInputElement;
+    input.value = `${full.slice(0, 900)}\n${full.slice(900)} `;
+    input.dispatchEvent(new Event("input"));
+    pass();
+    q("[data-form]").dispatchEvent(new Event("submit", { cancelable: true }));
+    expect(q("[data-address-error]").textContent).toBe("");
+    expect(api.claim).toHaveBeenCalledWith(full, expect.any(String));
   });
 
   it("sends a claim, follows it and shows the payment", async () => {

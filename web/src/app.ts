@@ -169,7 +169,7 @@ export function start(root: Document, deps: Deps): { ready: Promise<void> } {
     show(tokenError, null);
     show(formError, null);
     if (!payable(address)) {
-      show(addressError, "Paste a Zoka Quantic Testnet short address (it starts with zqtest2) or an exchange deposit address (zqtesti2).");
+      show(addressError, "Paste a Zoka Quantic Testnet address: the short one (zqtest2…), the full one or an exchange deposit address (zqtesti2…).");
       return;
     }
     busy = true;
