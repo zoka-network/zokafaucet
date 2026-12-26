@@ -235,6 +235,32 @@ class FakeEngine:
         return subprocess.CompletedProcess(args, 0, self.before + self.send_reply, "")
 
 
+class LeavingEngine:
+    """A send whose payment leaves and is reserved, but whose process then
+    times out or ends with an unknown outcome."""
+
+    def __init__(self, ending: str):
+        self.ending, self.paid = ending, []
+        self.balance = {"spendable_atoms": 1000 * ATOMS, "max_sendable_atoms": 999 * ATOMS, "pending_payment": None, "pending_payments": [], "node_behind": False}
+
+    def mine(self):
+        self.balance["pending_payment"] = None
+        self.balance["pending_payments"] = []
+
+    def __call__(self, args, **kw):
+        if args[2] == "balance":
+            return subprocess.CompletedProcess(args, 0, json.dumps(self.balance), "")
+        self.paid.append(args[args.index("--to") + 1])
+        txid = f"{len(self.paid):02x}" * 32
+        self.balance["pending_payment"] = {"txid": txid}
+        self.balance["pending_payments"] = [{"txid": txid}]
+        if len(self.paid) == 1 and self.ending == "timeout":
+            raise subprocess.TimeoutExpired(args, kw.get("timeout"))
+        if len(self.paid) == 1:
+            return subprocess.CompletedProcess(args, 1, "", f"payment {txid}: submission outcome is unknown (node API 127.0.0.1:9190: timed out); its inputs remain reserved")
+        return subprocess.CompletedProcess(args, 0, json.dumps({"txid": txid}), "")
+
+
 def config(tmp: str) -> Config:
     return Config(data=Path(tmp), peer=Path(tmp) / "seed2.json", password="pw", turnstile_secret="sk")
 
@@ -305,6 +331,23 @@ class Paying(unittest.TestCase):
         self.assertEqual(found["txid"], "ab" * 32)  # from the wallet's pending payment
         # The reserved note still counts in the faucet's balance.
         self.assertEqual(self.state.spendable_atoms + self.state.reserved_atoms, 20_000 * ATOMS)
+
+    def test_a_send_that_left_but_ended_badly_is_not_paid_again(self):
+        # Until 26/12/2026 a send that timed out, or ended with an unknown
+        # outcome after the payment had left, put the claim back in the queue,
+        # and once the first payment was mined the claim was paid a second time.
+        for ending, wallet, ip in (("timeout", ALICE, "203.0.113.1"), ("unknown", CAROL, "203.0.113.2")):
+            with self.subTest(ending=ending):
+                engine = LeavingEngine(ending)
+                worker = Worker(self.config, self.store, Wallet(self.config, run=engine), State())
+                claim, _ = self.store.admit(wallet, ip, 10 * ATOMS, 400 * ATOMS, time.time())
+                worker.step()
+                self.assertEqual(self.store.get(claim)["status"], "sent")
+                engine.mine()
+                worker.step()
+                worker.step()
+                self.assertEqual(len(engine.paid), 1)
+                self.assertEqual(self.store.get(claim)["error"], "interrupted while sending")
 
     def test_reads_the_answer_after_other_json_lines(self):
         self.assertEqual(faucet.last_json_line('{"checkpoint_accepted":1}' + "\n" + '{"txid":"ab"}' + "\n"), {"txid": "ab"})

@@ -433,7 +433,7 @@ class Worker:
         """One pass. Returns how long to wait before the next one."""
         claim = self.store.next_queued()
         try:
-            self.refresh()
+            figures = self.refresh()
         except WalletError as exc:
             self.state.error = str(exc)
             log(f"balance: {exc}")
@@ -447,12 +447,23 @@ class Worker:
         if self.state.empty:
             return 60
         claim_id, address, amount, attempts = claim
+        before = {str(p.get("txid")) for p in (figures.get("pending_payments") or []) if isinstance(p, dict)}
         self.store.set(claim_id, "sending", attempt=True)
         try:
             reply = self.wallet.send(address, amount)
         except WalletError as exc:
             reason = str(exc)
             log(f"send {claim_id[:8]}: {reason}")
+            # A send that left a payment reserved may have reached the network:
+            # it is never queued again (as after a restart while sending).
+            try:
+                after = {str(p.get("txid")) for p in (self.refresh().get("pending_payments") or []) if isinstance(p, dict)}
+            except WalletError:
+                after = None
+            if after is None or after - before:
+                new = sorted(after - before) if after else []
+                self.store.set(claim_id, "sent", txid=new[0] if new else None, error="interrupted while sending")
+                return 30
             if any(word in reason for word in TRANSIENT) and attempts < 5:
                 self.store.set(claim_id, "queued", error=None)
                 return 30
