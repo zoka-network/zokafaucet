@@ -52,4 +52,6 @@ npm run build   # dist/ and dist/SHA256SUMS.txt
 
 ## License
 
+Created and maintained by **Natosh Zoka**.
+
 [MIT](LICENSE). The bundled fonts keep their own licenses.
