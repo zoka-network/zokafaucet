@@ -47,3 +47,7 @@ npm install
 npm test
 npm run build   # dist/ and dist/SHA256SUMS.txt
 ```
+
+## License
+
+[MIT](LICENSE). The bundled fonts keep their own licenses.
