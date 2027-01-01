@@ -10,6 +10,8 @@ Served at `faucet.zoka.network`.
   next to seed2 and is reached at `https://api.zokascan.cc/faucet/` through
   the same Cloudflare tunnel as the explorer's API.
 
+![The faucet page](docs/images/faucet.png)
+
 ## Rules
 
 - 10 ZKA per request, one request every 24 hours per wallet and per client IP
